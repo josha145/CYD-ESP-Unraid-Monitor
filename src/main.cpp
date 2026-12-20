@@ -650,7 +650,7 @@ void gaugeCard(int x, int y, const char* label, float pct) {
   rrect(x, y, w, h, 12, C_CARD, C_BG);
   int cx = x + w / 2, cy = y + 37;
   uint16_t c = pct >= 0 ? pctColor(pct) : C_MUTED;
-  ring(cx, cy, 30, 6, pct, c, C_CARD);
+  ring(cx, cy, 32, 6, pct, c, C_CARD);
   if (pct >= 0) {
     String num = String((int)round(pct));
     int w1 = textW(num, F_L), w2 = textW("%", F_S);
@@ -699,9 +699,12 @@ void drawOverview() {
     else if (S.parityStatus == "COMPLETED") pc = C_OK;
   }
 
-  char cap[32];
-  const double TB = 1024.0 * 1024.0 * 1024.0;
-  snprintf(cap, sizeof(cap), "%.1f / %.1f TB", S.usedKB / TB, S.totalKB / TB);
+  // free space (the Array ring already shows % used)
+  char cap[24];
+  double freeKB = max(0.0, S.totalKB - S.usedKB);
+  const double GB = 1024.0 * 1024.0, TB = GB * 1024.0;
+  if (freeKB >= TB) snprintf(cap, sizeof(cap), "%.1f TB", freeKB / TB);
+  else              snprintf(cap, sizeof(cap), "%.0f GB", freeKB / GB);
 
   int r1 = y + 88, r2 = r1 + 42;
   statTile(6,   r1, "UPTIME", fmtUptime(S.uptimeSecs), C_TEXT);
@@ -709,7 +712,7 @@ void drawOverview() {
   statTile(214, r1, "PARITY", par, pc);
   statTile(6,   r2, "DOCKER", S.dockerOk ? String(dr) + " / " + String(S.containers.size()) + " up" : String("n/a"), C_TEXT);
   statTile(110, r2, "VMS", S.vmsOk ? String(vr) + " / " + String(S.vms.size()) + " up" : String("n/a"), C_TEXT);
-  statTile(214, r2, "STORAGE", S.totalKB > 0 ? String(cap) : String("--"), C_TEXT);
+  statTile(214, r2, "FREE SPACE", S.totalKB > 0 ? String(cap) : String("--"), C_TEXT);
 }
 
 // Page indicator: dots for a few pages, "n / N" beyond that
@@ -855,10 +858,8 @@ void settingsRow(int y, const char* label, BtnType t, int icon, bool toggle = fa
     G->drawSmoothCircle(ix, iy, 6, C_ACC, C_CARD2);
     dot(ix, iy, 2, C_ACC, C_CARD2);
   } else {                                           // contrast
-    G->drawSmoothCircle(ix, iy, 6, C_ACC, C_CARD2);
-    G->fillRect(ix, iy - 5, 6, 11, C_CARD2);
     dot(ix, iy, 5, C_ACC, C_CARD2);
-    G->fillRect(ix, iy - 6, 7, 13, C_CARD2);
+    G->fillRect(ix + 1, iy - 6, 7, 13, C_CARD2);
     G->drawSmoothCircle(ix, iy, 6, C_ACC, C_CARD2);
   }
   txt(label, x + 36, iy, 0, F_M, C_TEXT, C_CARD2);
