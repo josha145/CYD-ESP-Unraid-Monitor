@@ -1,0 +1,44 @@
+name: Build firmware
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('platformio.ini') }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PlatformIO + esptool
+        run: pip install platformio "esptool<5"
+
+      - name: Build
+        run: pio run -e ili9341 -e st7789
+
+      - name: Merge into single flashable .bin files (flash at 0x0)
+        run: |
+          mkdir -p out
+          BOOT_APP0=~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin
+          for e in ili9341 st7789; do
+            B=.pio/build/$e
+            python -m esptool --chip esp32 merge_bin -o out/unraid-panel-$e-full.bin \
+              --flash_mode dio --flash_freq 40m --flash_size 4MB \
+              0x1000 $B/bootloader.bin 0x8000 $B/partitions.bin \
+              0xe000 $BOOT_APP0 0x10000 $B/firmware.bin
+          done
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unraid-panel-firmware
+          path: out/*.bin
