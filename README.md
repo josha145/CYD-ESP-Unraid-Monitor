@@ -11,6 +11,11 @@ It shows your Unraid server's status and lets you control it, using the GraphQL 
 **VMs tab:** each VM with Start/Stop
 **Array tab:** each disk with status, temperature and spun-down marker (zz), plus Start/Stop array and parity check (read-only) / cancel
 
+![New UI (rendered mockup)](docs/ui-preview.png)
+
+The interface uses anti-aliased Inter fonts, ring gauges and card layouts, rendered in full 16-bit colour.
+Fonts live in `src/fonts/` and can be regenerated in other sizes with `tools/make_vlw_font.py`.
+
 Every action asks you to confirm first. Tap the header bar to open Settings: WiFi/server setup, touch recalibration, colour inversion.
 
 ## 1. Make an API key in Unraid

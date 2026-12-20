@@ -12,8 +12,15 @@
 #include <TFT_eSPI.h>
 #include <XPT2046_Touchscreen.h>
 #include <time.h>
+#include <math.h>
 #include <vector>
 #include <algorithm>
+
+// Anti-aliased Inter fonts (generated with tools/make_vlw_font.py)
+#include "fonts/InterMed12.h"
+#include "fonts/InterSemi15.h"
+#include "fonts/InterBold20.h"
+#include "fonts/InterBold28.h"
 
 // ---------- Hardware ----------
 #define XPT_IRQ  36
@@ -24,20 +31,28 @@
 
 TFT_eSPI tft;
 TFT_eSprite spr(&tft);
-bool useSprite = false;
 SPIClass touchSPI(VSPI);
 XPT2046_Touchscreen ts(XPT_CS, XPT_IRQ);
 Preferences prefs;
 
 // ---------- Layout ----------
 const int SCR_W = 320, SCR_H = 240;
-const int HEADER_H = 22;
-const int TABS_H = 36;
-const int CONTENT_Y = HEADER_H;
-const int CONTENT_H = SCR_H - HEADER_H - TABS_H;  // 182
+const int HEADER_H = 26;
+const int TABS_H = 38;
+const int CONTENT_Y = HEADER_H;                      // 26
+const int CONTENT_B = SCR_H - TABS_H;                // 202 (first row of the tab bar)
 const char* AP_NAME = "UnraidPanel-Setup";
 
-uint16_t C_BG, C_PANEL, C_PANEL2, C_TEXT, C_DIM, C_ACC, C_OK, C_BAD, C_WARN;
+// Fonts
+#define F_S  InterMed12     // labels, captions
+#define F_M  InterSemi15    // body text, buttons
+#define F_L  InterBold20    // values, dialog titles
+#define F_XL InterBold28    // splash
+
+// Palette (set in initColors)
+uint16_t C_BG, C_CARD, C_CARD2, C_LINE, C_TEXT, C_DIM, C_MUTED,
+         C_ACC, C_OK, C_BAD, C_WARN,
+         C_ACC_BG, C_OK_BG, C_BAD_BG, C_WARN_BG;
 
 // ---------- Config ----------
 String cfgUrl, cfgKey, gqlUrl;
@@ -69,7 +84,8 @@ SemaphoreHandle_t mtx;
 Action pending;
 volatile bool dataDirty = true;
 volatile bool forceAll = true;
-String toastMsg; uint32_t toastUntil = 0;
+enum ToastKind { TK_INFO, TK_OK, TK_BAD };
+String toastMsg; uint32_t toastUntil = 0; ToastKind toastKind = TK_INFO;
 
 void lock()   { xSemaphoreTake(mtx, portMAX_DELAY); }
 void unlock() { xSemaphoreGive(mtx); }
@@ -81,35 +97,72 @@ enum BtnType { B_TAB, B_HEADER, B_ITEM, B_PREV, B_NEXT, B_ARRAY, B_PARITY,
                B_OK, B_CANCEL, B_SET_PORTAL, B_SET_CAL, B_SET_INVERT };
 struct Btn { int16_t x, y, w, h; BtnType t; int16_t idx; };
 std::vector<Btn> btns;
+bool collectBtns = true;          // only register buttons on the first render strip
 Tab tab = T_OVERVIEW;
 Modal modal = M_NONE;
-Action confirmAct; String confirmText, confirmSub;
+Action confirmAct; String confirmText, confirmSub; uint16_t confirmTone;
 int pageDocker = 0, pageVms = 0, pageDisks = 0;
 bool uiDirty = true;
 bool wantCalibrate = false;
 const int ROWS_PER_PAGE = 5;
 const int DISK_ROWS = 7;
 
+// ---------- Rendering target ----------
+// The screen is rendered in horizontal strips through one 16-bit sprite (full colour,
+// no flicker, ~51 KB RAM). If that can't be allocated we draw straight to the panel.
+TFT_eSPI* G = &tft;
+int stripH = 0;                   // 0 = drawing directly to the display
+const uint8_t* loadedFont[2] = {nullptr, nullptr};
+
 // =====================================================================
 // Helpers
 // =====================================================================
+uint16_t rgb(uint32_t hex) { return tft.color565((hex >> 16) & 0xFF, (hex >> 8) & 0xFF, hex & 0xFF); }
+uint16_t tint(uint16_t c, uint8_t amount = 46) { return tft.alphaBlend(amount, c, C_CARD); }
+
 void initColors() {
-  C_BG     = tft.color565(14, 16, 20);
-  C_PANEL  = tft.color565(34, 38, 46);
-  C_PANEL2 = tft.color565(56, 62, 74);
-  C_TEXT   = TFT_WHITE;
-  C_DIM    = tft.color565(150, 156, 168);
-  C_ACC    = tft.color565(241, 90, 44);   // Unraid orange
-  C_OK     = tft.color565(60, 200, 110);
-  C_BAD    = tft.color565(230, 70, 70);
-  C_WARN   = tft.color565(240, 190, 40);
+  C_BG    = rgb(0x0B0D12);
+  C_CARD  = rgb(0x171A22);
+  C_CARD2 = rgb(0x232733);
+  C_LINE  = rgb(0x2E3341);
+  C_TEXT  = rgb(0xECEEF3);
+  C_DIM   = rgb(0x8C93A3);
+  C_MUTED = rgb(0x5A6170);
+  C_ACC   = rgb(0xFF6A2B);   // Unraid orange
+  C_OK    = rgb(0x34D399);
+  C_BAD   = rgb(0xF87171);
+  C_WARN  = rgb(0xFBBF24);
+  C_ACC_BG = tint(C_ACC); C_OK_BG = tint(C_OK); C_BAD_BG = tint(C_BAD); C_WARN_BG = tint(C_WARN);
 }
 
-String fitText(TFT_eSPI* g, String s, int maxW, int font) {
-  if (g->textWidth(s, font) <= maxW) return s;
-  while (s.length() > 1 && g->textWidth(s + "..", font) > maxW) s.remove(s.length() - 1);
-  return s + "..";
+void useFont(const uint8_t* f) {
+  int i = G == &tft ? 0 : 1;
+  if (loadedFont[i] != f) { G->loadFont(f); loadedFont[i] = f; }
 }
+
+int textW(const String& s, const uint8_t* f) { useFont(f); return G->textWidth(s); }
+
+String fitText(String s, int maxW, const uint8_t* f) {
+  useFont(f);
+  if (G->textWidth(s) <= maxW) return s;
+  while (s.length() > 1 && G->textWidth(s + "…") > maxW) s.remove(s.length() - 1);
+  return s + "…";
+}
+
+// Draw text with its cap height centred on y. align: 0 = left, 1 = centre, 2 = right.
+// bg is only used when drawing straight to the panel; sprites blend with what's underneath.
+void txt(const String& s, int x, int y, int align, const uint8_t* f, uint16_t fg, uint16_t bg) {
+  useFont(f);
+  G->setTextDatum(align == 0 ? L_BASELINE : align == 1 ? C_BASELINE : R_BASELINE);
+  if (G == &tft) G->setTextColor(fg, bg); else G->setTextColor(fg);
+  G->drawString(s, x, y + G->gFont.ascent / 2);
+}
+
+void rrect(int x, int y, int w, int h, int r, uint16_t c, uint16_t bg) {
+  G->fillSmoothRoundRect(x, y, w, h, r, c, bg);
+}
+
+void dot(int x, int y, int r, uint16_t c, uint16_t bg) { G->fillSmoothCircle(x, y, r, c, bg); }
 
 double toNum(JsonVariantConst v) {
   if (v.is<const char*>()) return atof(v.as<const char*>());
@@ -125,22 +178,90 @@ String fmtUptime(long s) {
   return String(b);
 }
 
-uint16_t pctColor(float p) { return p < 70 ? C_OK : (p < 90 ? C_WARN : C_BAD); }
-
-void setToast(const String& m, uint32_t ms = 3500) { toastMsg = m; toastUntil = millis() + ms; }
-
-void addBtn(int x, int y, int w, int h, BtnType t, int idx = 0) {
-  btns.push_back({(int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h, t, (int16_t)idx});
+// "NEVER_RUN" -> "Never run"
+String pretty(String s) {
+  s.replace("_", " ");
+  s.toLowerCase();
+  if (s.length()) s.setCharAt(0, toupper(s[0]));
+  return s;
 }
 
-// Draw a button inside the content area (local coords) and register it in screen coords
-void cBtn(TFT_eSPI* g, int x, int y, int w, int h, const String& label, uint16_t bg, uint16_t fg,
-          BtnType t, int idx = 0) {
-  g->fillRoundRect(x, y, w, h, 5, bg);
-  g->setTextColor(fg);
-  g->setTextDatum(MC_DATUM);
-  g->drawString(label, x + w / 2, y + h / 2 + 1, 2);
-  addBtn(x, y + CONTENT_Y, w, h, t, idx);
+uint16_t pctColor(float p) { return p < 70 ? C_OK : (p < 90 ? C_WARN : C_BAD); }
+uint16_t tempColor(int t)  { return t >= 50 ? C_BAD : (t >= 45 ? C_WARN : C_OK); }
+
+void setToast(const String& m, uint32_t ms = 3500, ToastKind k = TK_INFO) {
+  toastMsg = m; toastUntil = millis() + ms; toastKind = k;
+}
+
+void addBtn(int x, int y, int w, int h, BtnType t, int idx = 0) {
+  if (collectBtns) btns.push_back({(int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h, t, (int16_t)idx});
+}
+
+// Pill button with a text label
+void pillBtn(int x, int y, int w, int h, const String& label, uint16_t bg, uint16_t fg, uint16_t under,
+             BtnType t, int idx = 0) {
+  rrect(x, y, w, h, h / 2 > 12 ? 12 : h / 2, bg, under);
+  txt(fitText(label, w - 12, F_M), x + w / 2, y + h / 2, 1, F_M, fg, bg);
+  addBtn(x, y, w, h, t, idx);
+}
+
+// ---------- Icons ----------
+void iconGrid(int cx, int cy, uint16_t c, uint16_t bg) {
+  for (int i = 0; i < 4; i++) rrect(cx - 7 + (i % 2) * 8, cy - 7 + (i / 2) * 8, 6, 6, 2, c, bg);
+}
+void iconDocker(int cx, int cy, uint16_t c, uint16_t bg) {   // stacked containers
+  for (int i = 0; i < 3; i++) rrect(cx - 8 + i * 6, cy + 1, 5, 5, 1, c, bg);
+  for (int i = 0; i < 2; i++) rrect(cx - 5 + i * 6, cy - 5, 5, 5, 1, c, bg);
+  rrect(cx - 2, cy - 11, 5, 5, 1, c, bg);
+}
+void iconVm(int cx, int cy, uint16_t c, uint16_t bg) {       // monitor
+  rrect(cx - 9, cy - 8, 18, 13, 3, c, bg);
+  G->fillRect(cx - 7, cy - 6, 14, 9, bg);
+  G->fillRect(cx - 1, cy + 5, 2, 3, c);
+  rrect(cx - 5, cy + 7, 10, 2, 1, c, bg);
+}
+void iconDisk(int cx, int cy, uint16_t c, uint16_t bg) {     // two drive bays
+  for (int i = 0; i < 2; i++) {
+    int y = cy - 8 + i * 9;
+    rrect(cx - 9, y, 18, 7, 2, c, bg);
+    G->fillCircle(cx + 5, y + 3, 1, bg);
+  }
+}
+void iconGear(int cx, int cy, uint16_t c, uint16_t bg) {
+  for (int i = 0; i < 4; i++) {
+    float a = i * PI / 4;
+    G->drawWideLine(cx - cos(a) * 7, cy - sin(a) * 7, cx + cos(a) * 7, cy + sin(a) * 7, 3, c, bg);
+  }
+  dot(cx, cy, 5, c, bg);
+  dot(cx, cy, 2, bg, c);
+}
+void iconWifi(int x, int y, int rssi, uint16_t on, uint16_t off) {  // x,y = bottom-left of bars
+  int bars = rssi == 0 ? 0 : rssi > -55 ? 4 : rssi > -65 ? 3 : rssi > -75 ? 2 : 1;
+  for (int i = 0; i < 4; i++) {
+    int h = 3 + i * 3;
+    G->fillRoundRect(x + i * 4, y - h, 3, h, 1, i < bars ? on : off);
+  }
+}
+void iconPlay(int cx, int cy, uint16_t c) { G->fillTriangle(cx - 3, cy - 5, cx - 3, cy + 5, cx + 5, cy, c); }
+void iconStop(int cx, int cy, uint16_t c, uint16_t bg) { rrect(cx - 4, cy - 4, 9, 9, 2, c, bg); }
+void chevron(int cx, int cy, bool right, uint16_t c, uint16_t bg) {
+  int d = right ? 1 : -1;
+  G->drawWideLine(cx - 2 * d, cy - 5, cx + 2 * d, cy, 2, c, bg);
+  G->drawWideLine(cx + 2 * d, cy, cx - 2 * d, cy + 5, 2, c, bg);
+}
+
+// Gauge ring: 270° sweep with the opening at the bottom.
+void ring(int cx, int cy, int r, int th, float pct, uint16_t c, uint16_t bg) {
+  G->drawSmoothArc(cx, cy, r, r - th, 45, 315, C_LINE, bg, true);
+  if (pct <= 0) return;
+  int end = 45 + (int)(270 * min(pct, 100.0f) / 100.0f);
+  if (end <= 46) end = 46;
+  G->drawArc(cx, cy, r, r - th, 45, end, c, bg, true);
+  float rm = r - th / 2.0f;
+  for (int a : {45, end}) {
+    float rad = a * PI / 180.0f;
+    G->fillSmoothCircle(cx - sin(rad) * rm, cy + cos(rad) * rm, th / 2, c);
+  }
 }
 
 // =====================================================================
@@ -167,6 +288,17 @@ void computeGqlUrl() {
 }
 
 // =====================================================================
+// Full-screen messages (drawn straight to the panel)
+// =====================================================================
+void screenMsg(const String& title, const String& l1, const String& l2, uint16_t titleCol) {
+  G = &tft;
+  tft.fillScreen(C_BG);
+  txt(title, SCR_W / 2, 96, 1, F_XL, titleCol, C_BG);
+  if (l1.length()) txt(l1, SCR_W / 2, 134, 1, F_M, C_TEXT, C_BG);
+  if (l2.length()) txt(l2, SCR_W / 2, 158, 1, F_S, C_DIM, C_BG);
+}
+
+// =====================================================================
 // Touch
 // =====================================================================
 bool readRawAvg(int& rx, int& ry) {
@@ -185,10 +317,14 @@ bool readRawAvg(int& rx, int& ry) {
   return true;
 }
 
-void drawCross(int x, int y, uint16_t c) {
-  tft.drawLine(x - 10, y, x + 10, y, c);
-  tft.drawLine(x, y - 10, x, y + 10, c);
-  tft.drawCircle(x, y, 4, c);
+void drawTarget(int x, int y) {
+  G = &tft;
+  tft.drawSmoothCircle(x, y, 9, C_ACC, C_BG);
+  tft.drawWideLine(x - 14, y, x - 4, y, 2, C_ACC, C_BG);
+  tft.drawWideLine(x + 4, y, x + 14, y, 2, C_ACC, C_BG);
+  tft.drawWideLine(x, y - 14, x, y - 4, 2, C_ACC, C_BG);
+  tft.drawWideLine(x, y + 4, x, y + 14, 2, C_ACC, C_BG);
+  tft.fillSmoothCircle(x, y, 2, C_TEXT, C_BG);
 }
 
 void calibrate() {
@@ -197,12 +333,8 @@ void calibrate() {
   for (;;) {
     bool good = true;
     for (int i = 0; i < 3 && good; i++) {
-      tft.fillScreen(C_BG);
-      tft.setTextColor(C_TEXT); tft.setTextDatum(MC_DATUM);
-      tft.drawString("Touch calibration", 160, 100, 4);
-      tft.setTextColor(C_DIM);
-      tft.drawString("Tap the centre of the cross (use the stylus)", 160, 135, 2);
-      drawCross(px[i], py[i], C_ACC);
+      screenMsg("Calibrate touch", "Tap the centre of the target", "A stylus works best  ·  " + String(i + 1) + " of 3", C_TEXT);
+      drawTarget(px[i], py[i]);
       good = readRawAvg(rx[i], ry[i]);
     }
     if (!good) continue;
@@ -211,8 +343,7 @@ void calibrate() {
     if (!cal.swap) { cal.x1 = rx[0]; cal.x2 = rx[1]; cal.y1 = ry[0]; cal.y2 = ry[2]; }
     else           { cal.x1 = ry[0]; cal.x2 = ry[1]; cal.y1 = rx[0]; cal.y2 = rx[2]; }
     if (abs(cal.x2 - cal.x1) < 400 || abs(cal.y2 - cal.y1) < 400) {
-      tft.fillScreen(C_BG); tft.setTextColor(C_BAD); tft.setTextDatum(MC_DATUM);
-      tft.drawString("That didn't look right - again", 160, 120, 2);
+      screenMsg("Let's try again", "That tap didn't line up", "", C_BAD);
       delay(1500);
       continue;
     }
@@ -420,7 +551,8 @@ void runAction(const Action& a) {
   JsonDocument d; String err;
   bool ok = gql(q, a.id, d, err, 60000);
   lock();
-  setToast(ok ? ("Done: " + a.label) : ("Failed: " + err), ok ? 3000 : 6000);
+  if (ok) setToast("Done: " + a.label, 3000, TK_OK);
+  else    setToast("Failed: " + err, 6000, TK_BAD);
   dataDirty = true;
   unlock();
 }
@@ -454,92 +586,105 @@ void fetcherTask(void*) {
 // =====================================================================
 // Drawing
 // =====================================================================
+uint16_t arrayStateColor() {
+  return S.arrayState == "STARTED" ? C_OK : (S.arrayState == "STOPPED" ? C_BAD : C_WARN);
+}
+
 void drawHeader() {
-  tft.fillRect(0, 0, SCR_W, HEADER_H, C_PANEL);
-  tft.setTextDatum(ML_DATUM);
-  tft.setTextColor(C_ACC);
-  tft.drawString(fitText(&tft, S.hostname, 130, 2), 6, HEADER_H / 2 + 1, 2);
+  // hostname
+  String host = fitText(S.hostname, 130, F_M);
+  txt(host, 10, HEADER_H / 2, 0, F_M, C_TEXT, C_BG);
+  int x = 10 + textW(host, F_M) + 8;
 
-  String as = S.arrayState;
-  uint16_t ac = as == "STARTED" ? C_OK : (as == "STOPPED" ? C_BAD : C_WARN);
-  int aw = tft.textWidth(as, 1) + 12;
-  tft.fillRoundRect(150, 4, aw, 14, 4, ac);
-  tft.setTextColor(TFT_BLACK); tft.setTextDatum(MC_DATUM);
-  tft.drawString(as, 150 + aw / 2, 11, 1);
+  // array state chip
+  uint16_t ac = arrayStateColor();
+  String as = pretty(S.arrayState);
+  int cw = textW(as, F_S) + 22;
+  rrect(x, 5, cw, 17, 8, tint(ac, 60), C_BG);
+  dot(x + 8, 13, 3, ac, tint(ac, 60));
+  txt(as, x + 14, 13, 0, F_S, ac, tint(ac, 60));
 
-  // status dot + RSSI
-  tft.fillCircle(SCR_W - 10, HEADER_H / 2, 4, S.ok ? C_OK : C_BAD);
-  tft.setTextColor(C_DIM); tft.setTextDatum(MR_DATUM);
-  String r = WiFi.status() == WL_CONNECTED ? String(WiFi.RSSI()) + "dBm" : "no wifi";
-  tft.drawString(r, SCR_W - 20, HEADER_H / 2 + 1, 1);
+  // connection: wifi bars (red when Unraid can't be reached) + settings gear
+  bool wifi = WiFi.status() == WL_CONNECTED;
+  iconWifi(SCR_W - 52, 19, wifi ? WiFi.RSSI() : 0, S.ok ? C_DIM : C_BAD, C_LINE);
+  if (!S.ok) dot(SCR_W - 56, 7, 3, C_BAD, C_BG);
+  iconGear(SCR_W - 16, 13, C_DIM, C_BG);
   addBtn(0, 0, SCR_W, HEADER_H, B_HEADER);
 }
 
 void drawTabs() {
   const char* names[4] = {"Overview", "Docker", "VMs", "Array"};
-  int y = SCR_H - TABS_H;
-  tft.fillRect(0, y, SCR_W, TABS_H, C_PANEL);
+  int y = CONTENT_B;
+  G->fillRect(0, y, SCR_W, TABS_H, C_CARD);
+  G->drawFastHLine(0, y, SCR_W, C_LINE);
   for (int i = 0; i < 4; i++) {
-    int x = i * 80;
+    int x = i * 80, cx = x + 40;
     bool sel = i == (int)tab;
-    if (sel) tft.fillRect(x, y, 80, 3, C_ACC);
-    tft.setTextColor(sel ? C_TEXT : C_DIM);
-    tft.setTextDatum(MC_DATUM);
-    tft.drawString(names[i], x + 40, y + TABS_H / 2 + 2, 2);
+    uint16_t bg = C_CARD;
+    if (sel) { rrect(x + 6, y + 4, 68, 31, 10, C_ACC_BG, C_CARD); bg = C_ACC_BG; }
+    uint16_t c = sel ? C_ACC : C_DIM;
+    int iy = y + 13;
+    switch (i) {
+      case 0: iconGrid(cx, iy, c, bg); break;
+      case 1: iconDocker(cx, iy + 2, c, bg); break;
+      case 2: iconVm(cx, iy, c, bg); break;
+      case 3: iconDisk(cx, iy, c, bg); break;
+    }
+    txt(names[i], cx, y + 29, 1, F_S, sel ? C_TEXT : C_DIM, bg);
     addBtn(x, y, 80, TABS_H, B_TAB, i);
   }
 }
 
-void drawBar(TFT_eSPI* g, int y, const char* label, float pct, const String& right) {
-  g->setTextDatum(ML_DATUM); g->setTextColor(C_DIM);
-  g->drawString(label, 8, y + 7, 2);
-  int bx = 62, bw = 170, bh = 14;
-  g->fillRoundRect(bx, y, bw, bh, 4, C_PANEL2);
+// Card with an icon bubble, a title and a detail line, centred in the content area
+void drawCenteredMsg(const String& title, const String& detail, const String& foot, uint16_t c) {
+  int cy = CONTENT_Y + (CONTENT_B - CONTENT_Y) / 2;
+  dot(SCR_W / 2, cy - 38, 18, tint(c, 70), C_BG);
+  txt("!", SCR_W / 2, cy - 38, 1, F_L, c, tint(c, 70));
+  txt(fitText(title, 300, F_L), SCR_W / 2, cy + 2, 1, F_L, C_TEXT, C_BG);
+  if (detail.length()) txt(fitText(detail, 300, F_M), SCR_W / 2, cy + 28, 1, F_M, C_DIM, C_BG);
+  if (foot.length())   txt(fitText(foot, 300, F_S), SCR_W / 2, cy + 50, 1, F_S, C_MUTED, C_BG);
+}
+
+void gaugeCard(int x, int y, const char* label, float pct) {
+  const int w = 100, h = 84;
+  rrect(x, y, w, h, 12, C_CARD, C_BG);
+  int cx = x + w / 2, cy = y + 37;
+  uint16_t c = pct >= 0 ? pctColor(pct) : C_MUTED;
+  ring(cx, cy, 32, 6, pct, c, C_CARD);
   if (pct >= 0) {
-    int w = (int)(bw * min(pct, 100.0f) / 100.0f);
-    if (w > 0) g->fillRoundRect(bx, y, max(w, 8), bh, 4, pctColor(pct));
+    String num = String((int)round(pct));
+    int w1 = textW(num, F_L), w2 = textW("%", F_S);
+    int sx = cx - (w1 + w2 + 1) / 2;
+    txt(num, sx, cy, 0, F_L, C_TEXT, C_CARD);
+    txt("%", sx + w1 + 1, cy + 3, 0, F_S, C_DIM, C_CARD);
+  } else {
+    txt("--", cx, cy, 1, F_L, C_MUTED, C_CARD);
   }
-  g->setTextDatum(MR_DATUM); g->setTextColor(C_TEXT);
-  g->drawString(right, 314, y + 7, 2);
+  txt(label, cx, y + 74, 1, F_S, C_DIM, C_CARD);
 }
 
-void drawTile(TFT_eSPI* g, int x, int y, const char* label, const String& val, uint16_t vc) {
-  g->fillRoundRect(x, y, 100, 40, 5, C_PANEL);
-  g->setTextDatum(TL_DATUM); g->setTextColor(C_DIM);
-  g->drawString(label, x + 6, y + 4, 1);
-  g->setTextColor(vc);
-  g->drawString(fitText(g, val, 90, 2), x + 6, y + 18, 2);
+void statTile(int x, int y, const char* label, const String& val, uint16_t vc) {
+  const int w = 100, h = 38;
+  rrect(x, y, w, h, 10, C_CARD, C_BG);
+  txt(label, x + 10, y + 11, 0, F_S, C_MUTED, C_CARD);
+  txt(fitText(val, w - 18, F_M), x + 10, y + 27, 0, F_M, vc, C_CARD);
 }
 
-void drawCenteredMsg(TFT_eSPI* g, const String& a, const String& b, uint16_t ca) {
-  g->setTextDatum(MC_DATUM);
-  g->setTextColor(ca);
-  g->drawString(a, SCR_W / 2, CONTENT_H / 2 - 16, 4);
-  g->setTextColor(C_DIM);
-  g->drawString(fitText(g, b, 300, 2), SCR_W / 2, CONTENT_H / 2 + 14, 2);
-}
-
-void drawOverview(TFT_eSPI* g) {
+void drawOverview() {
   if (!S.ok) {
-    drawCenteredMsg(g, "Can't reach Unraid", S.err.length() ? S.err : String("Connecting..."), C_BAD);
-    g->setTextColor(C_DIM); g->setTextDatum(MC_DATUM);
-    g->drawString(fitText(g, gqlUrl, 300, 1), SCR_W / 2, CONTENT_H / 2 + 36, 1);
+    drawCenteredMsg("Can't reach Unraid", S.err.length() ? S.err : String("Connecting…"), gqlUrl, C_BAD);
     return;
   }
-  drawBar(g, 8, "CPU", S.cpu, S.cpu >= 0 ? String((int)round(S.cpu)) + "%" : String("--"));
-  drawBar(g, 32, "RAM", S.mem, S.mem >= 0 ? String((int)round(S.mem)) + "%" : String("--"));
+  int y = CONTENT_Y + 4;
   float ap = S.totalKB > 0 ? (float)(S.usedKB * 100.0 / S.totalKB) : -1;
-  drawBar(g, 56, "Array", ap, ap >= 0 ? String((int)round(ap)) + "%" : String("--"));
-  char cap[48];
-  const double TB = 1024.0 * 1024.0 * 1024.0;
-  snprintf(cap, sizeof(cap), "%.1f of %.1f TB used", S.usedKB / TB, S.totalKB / TB);
-  g->setTextDatum(TL_DATUM); g->setTextColor(C_DIM);
-  g->drawString(cap, 62, 75, 1);
+  gaugeCard(6,   y, "CPU", S.cpu);
+  gaugeCard(110, y, "Memory", S.mem);
+  gaugeCard(214, y, "Array", ap);
 
   // hottest disk
   String hot = "--"; uint16_t hc = C_TEXT; int maxT = -1;
-  for (auto& d : S.disks) if (d.hasTemp && d.temp > maxT) { maxT = d.temp; hot = d.name + " " + String(d.temp) + "C"; }
-  if (maxT >= 50) hc = C_BAD; else if (maxT >= 45) hc = C_WARN;
+  for (auto& d : S.disks) if (d.hasTemp && d.temp > maxT) { maxT = d.temp; hot = d.name + "  " + String(d.temp) + "°"; }
+  if (maxT >= 0) hc = tempColor(maxT);
 
   int dr = 0; for (auto& c : S.containers) if (c.running) dr++;
   int vr = 0; for (auto& v : S.vms) if (v.running) vr++;
@@ -547,143 +692,266 @@ void drawOverview(TFT_eSPI* g) {
   String par = "n/a";
   uint16_t pc = C_TEXT;
   if (S.parityOk) {
-    par = S.parityStatus;
-    if (S.parityStatus == "RUNNING" && S.parityProgress >= 0) { par = "Run " + String((int)S.parityProgress) + "%"; pc = C_WARN; }
+    par = pretty(S.parityStatus);
+    if (S.parityStatus == "RUNNING" && S.parityProgress >= 0) { par = "Running " + String((int)S.parityProgress) + "%"; pc = C_WARN; }
     else if (S.parityStatus == "PAUSED") pc = C_WARN;
     else if (S.parityStatus == "FAILED") pc = C_BAD;
+    else if (S.parityStatus == "COMPLETED") pc = C_OK;
   }
 
-  drawTile(g, 6,   92, "UPTIME", fmtUptime(S.uptimeSecs), C_TEXT);
-  drawTile(g, 110, 92, "HOTTEST DISK", hot, hc);
-  drawTile(g, 214, 92, "PARITY", par, pc);
-  drawTile(g, 6,   136, "DOCKER", S.dockerOk ? String(dr) + "/" + String(S.containers.size()) + " up" : String("n/a"), C_TEXT);
-  drawTile(g, 110, 136, "VMS", S.vmsOk ? String(vr) + "/" + String(S.vms.size()) + " up" : String("n/a"), C_TEXT);
-  drawTile(g, 214, 136, "DISKS", String(S.disks.size()), C_TEXT);
+  // free space (the Array ring already shows % used)
+  char cap[24];
+  double freeKB = max(0.0, S.totalKB - S.usedKB);
+  const double GB = 1024.0 * 1024.0, TB = GB * 1024.0;
+  if (freeKB >= TB) snprintf(cap, sizeof(cap), "%.1f TB", freeKB / TB);
+  else              snprintf(cap, sizeof(cap), "%.0f GB", freeKB / GB);
+
+  int r1 = y + 88, r2 = r1 + 42;
+  statTile(6,   r1, "UPTIME", fmtUptime(S.uptimeSecs), C_TEXT);
+  statTile(110, r1, "HOTTEST DISK", hot, hc);
+  statTile(214, r1, "PARITY", par, pc);
+  statTile(6,   r2, "DOCKER", S.dockerOk ? String(dr) + " / " + String(S.containers.size()) + " up" : String("n/a"), C_TEXT);
+  statTile(110, r2, "VMS", S.vmsOk ? String(vr) + " / " + String(S.vms.size()) + " up" : String("n/a"), C_TEXT);
+  statTile(214, r2, "FREE SPACE", S.totalKB > 0 ? String(cap) : String("--"), C_TEXT);
 }
 
-void drawItemList(TFT_eSPI* g, const std::vector<Item>& items, bool ok, const String& err,
-                  int& page, const char* emptyMsg) {
-  if (!ok) { drawCenteredMsg(g, "Unavailable", err, C_WARN); return; }
-  if (items.empty()) { drawCenteredMsg(g, emptyMsg, "", C_DIM); return; }
+// Page indicator: dots for a few pages, "n / N" beyond that
+void pageDots(int cx, int cy, int page, int pages) {
+  if (pages > 8) {
+    txt(String(page + 1) + " / " + String(pages), cx, cy, 1, F_S, C_DIM, C_BG);
+    return;
+  }
+  int total = (pages - 1) * 10 + 14, x = cx - total / 2;
+  for (int i = 0; i < pages; i++) {
+    if (i == page) { rrect(x, cy - 3, 14, 6, 3, C_ACC, C_BG); x += 20; }
+    else           { dot(x + 3, cy, 3, C_LINE, C_BG); x += 10; }
+  }
+}
+
+void pagerBtn(int x, int y, bool right) {
+  rrect(x, y, 52, 24, 12, C_CARD, C_BG);
+  chevron(x + 26, y + 12, right, C_TEXT, C_CARD);
+  addBtn(x, y - 2, 52, 28, right ? B_NEXT : B_PREV);
+}
+
+void drawItemList(const std::vector<Item>& items, bool ok, const String& err,
+                  int& page, const char* emptyMsg, const char* noun) {
+  if (!ok) { drawCenteredMsg("Unavailable", err, "", C_WARN); return; }
+  if (items.empty()) { drawCenteredMsg(emptyMsg, "", "", C_MUTED); return; }
   int pages = (items.size() + ROWS_PER_PAGE - 1) / ROWS_PER_PAGE;
   page = constrain(page, 0, pages - 1);
   for (int r = 0; r < ROWS_PER_PAGE; r++) {
     int i = page * ROWS_PER_PAGE + r;
     if (i >= (int)items.size()) break;
     const Item& it = items[i];
-    int y = 4 + r * 29;
-    g->fillRoundRect(4, y, 312, 26, 4, C_PANEL);
-    uint16_t dc = it.running ? (it.state == "PAUSED" ? C_WARN : C_OK) : C_DIM;
-    g->fillCircle(16, y + 13, 5, dc);
-    g->setTextDatum(ML_DATUM); g->setTextColor(C_TEXT);
-    g->drawString(fitText(g, it.name, 210, 2), 28, y + 14, 2);
-    cBtn(g, 248, y + 2, 64, 22, it.running ? "Stop" : "Start",
-         it.running ? C_BAD : C_OK, TFT_BLACK, B_ITEM, i);
+    int y = CONTENT_Y + 4 + r * 29;
+    rrect(6, y, 308, 26, 9, C_CARD, C_BG);
+    bool paused = it.state == "PAUSED";
+    uint16_t sc = it.running ? (paused ? C_WARN : C_OK) : C_MUTED;
+    dot(20, y + 13, 6, tint(sc, 70), C_CARD);
+    dot(20, y + 13, 3, sc, tint(sc, 70));
+
+    // action button: soft tinted pill with play / stop glyph
+    int bx = 262, bw = 46, by = y + 3, bh = 20;
+    uint16_t bc = it.running ? C_BAD : C_OK, bbg = it.running ? C_BAD_BG : C_OK_BG;
+    rrect(bx, by, bw, bh, 10, bbg, C_CARD);
+    if (it.running) iconStop(bx + bw / 2, by + bh / 2, bc, bbg);
+    else            iconPlay(bx + bw / 2, by + bh / 2, bc);
+    addBtn(bx - 6, y - 1, bw + 12, 28, B_ITEM, i);
+
+    String st = pretty(it.state);
+    int sw = textW(st, F_S);
+    txt(st, bx - 8, y + 13, 2, F_S, it.running ? C_DIM : C_MUTED, C_CARD);
+    txt(fitText(it.name, bx - 16 - sw - 34, F_M), 34, y + 13, 0, F_M, it.running ? C_TEXT : C_DIM, C_CARD);
   }
-  int ny = CONTENT_H - 32;
-  if (page > 0)         cBtn(g, 4, ny, 70, 28, "< Prev", C_PANEL2, C_TEXT, B_PREV);
-  if (page < pages - 1) cBtn(g, 246, ny, 70, 28, "Next >", C_PANEL2, C_TEXT, B_NEXT);
-  g->setTextDatum(MC_DATUM); g->setTextColor(C_DIM);
-  g->drawString(String(page + 1) + " / " + String(pages), SCR_W / 2, ny + 14, 2);
+  int ny = CONTENT_B - 28;
+  if (page > 0)         pagerBtn(6, ny, false);
+  if (page < pages - 1) pagerBtn(262, ny, true);
+  if (pages > 1) pageDots(SCR_W / 2, ny + 12, page, pages);
+  else {
+    int run = 0; for (auto& it : items) if (it.running) run++;
+    txt(String(run) + " of " + String(items.size()) + " " + noun + " running", SCR_W / 2, ny + 12, 1, F_S, C_MUTED, C_BG);
+  }
 }
 
-void drawArray(TFT_eSPI* g) {
+void drawArray() {
   int pages = max(1, (int)((S.disks.size() + DISK_ROWS - 1) / DISK_ROWS));
   pageDisks = constrain(pageDisks, 0, pages - 1);
+  int top = CONTENT_Y + 4;
+  rrect(6, top, 308, 140, 12, C_CARD, C_BG);
   if (S.disks.empty()) {
-    g->setTextDatum(MC_DATUM); g->setTextColor(C_DIM);
-    g->drawString(S.ok ? "No disks reported" : "No data", SCR_W / 2, 60, 2);
+    txt(S.ok ? "No disks reported" : "No data", SCR_W / 2, top + 70, 1, F_M, C_DIM, C_CARD);
   }
   for (int r = 0; r < DISK_ROWS; r++) {
     int i = pageDisks * DISK_ROWS + r;
     if (i >= (int)S.disks.size()) break;
     const Disk& d = S.disks[i];
-    int y = 3 + r * 20;
-    if (r % 2 == 0) g->fillRect(0, y, SCR_W, 20, C_PANEL);
-    g->setTextDatum(ML_DATUM);
-    g->setTextColor(C_TEXT);
-    g->drawString(fitText(g, d.name, 100, 2), 8, y + 10, 2);
-    g->setTextColor(d.status == "OK" ? C_OK : C_WARN);
-    g->drawString(fitText(g, d.status, 90, 2), 120, y + 10, 2);
-    String t = d.hasTemp && d.temp > 0 ? String(d.temp) + "C" : String("--");
-    uint16_t tc = !d.hasTemp ? C_DIM : (d.temp >= 50 ? C_BAD : (d.temp >= 45 ? C_WARN : C_TEXT));
-    g->setTextColor(tc);
-    g->drawString(t, 220, y + 10, 2);
-    g->setTextColor(C_DIM);
-    g->drawString(d.spinning ? "" : "zz", 280, y + 10, 2);
+    int y = top + 4 + r * 19, my = y + 9;
+    if (r > 0) G->drawFastHLine(16, y, 288, C_CARD2);
+    bool ok = d.status == "OK";
+    dot(20, my, 3, ok ? C_OK : C_WARN, C_CARD);
+    txt(fitText(d.name, 90, F_M), 30, my, 0, F_M, C_TEXT, C_CARD);
+    if (!ok) txt(fitText(pretty(d.status), 80, F_S), 124, my, 0, F_S, C_WARN, C_CARD);
+
+    if (!d.spinning) {
+      txt("standby", 300, my, 2, F_S, C_MUTED, C_CARD);
+    } else if (d.hasTemp && d.temp > 0) {
+      uint16_t tc = tempColor(d.temp);
+      int bx = 206, bw = 52;
+      G->fillRoundRect(bx, my - 2, bw, 4, 2, C_CARD2);
+      int fw = constrain((d.temp - 20) * bw / 40, 4, bw);
+      G->fillRoundRect(bx, my - 2, fw, 4, 2, tc);
+      txt(String(d.temp) + "°", 300, my, 2, F_M, tc, C_CARD);
+    } else {
+      txt("--", 300, my, 2, F_M, C_MUTED, C_CARD);
+    }
   }
-  int by = CONTENT_H - 34;
-  if (pageDisks > 0)         cBtn(g, 4, by, 40, 30, "<", C_PANEL2, C_TEXT, B_PREV);
-  if (pageDisks < pages - 1) cBtn(g, 48, by, 40, 30, ">", C_PANEL2, C_TEXT, B_NEXT);
+
+  int by = CONTENT_B - 28;
+  if (pages > 1) {
+    rrect(6, by, 30, 24, 12, pageDisks > 0 ? C_CARD2 : C_CARD, C_BG);
+    chevron(21, by + 12, false, pageDisks > 0 ? C_TEXT : C_MUTED, pageDisks > 0 ? C_CARD2 : C_CARD);
+    if (pageDisks > 0) addBtn(4, by - 2, 34, 28, B_PREV);
+    rrect(40, by, 30, 24, 12, pageDisks < pages - 1 ? C_CARD2 : C_CARD, C_BG);
+    chevron(55, by + 12, true, pageDisks < pages - 1 ? C_TEXT : C_MUTED, pageDisks < pages - 1 ? C_CARD2 : C_CARD);
+    if (pageDisks < pages - 1) addBtn(38, by - 2, 34, 28, B_NEXT);
+  }
   bool started = S.arrayState == "STARTED";
-  cBtn(g, 94, by, 108, 30, started ? "Stop array" : "Start array",
-       started ? C_BAD : C_OK, TFT_BLACK, B_ARRAY);
+  pillBtn(78, by, 116, 24, started ? "Stop array" : "Start array",
+          started ? C_BAD_BG : C_OK_BG, started ? C_BAD : C_OK, C_BG, B_ARRAY);
   bool parRun = S.parityStatus == "RUNNING" || S.parityStatus == "PAUSED";
-  cBtn(g, 208, by, 108, 30, parRun ? "Cancel check" : "Parity check",
-       parRun ? C_WARN : C_PANEL2, parRun ? TFT_BLACK : C_TEXT, B_PARITY);
+  String pl = parRun ? (S.parityProgress >= 0 ? "Cancel " + String((int)S.parityProgress) + "%" : String("Cancel check"))
+                     : String("Parity check");
+  pillBtn(198, by, 116, 24, pl, parRun ? C_WARN_BG : C_CARD2, parRun ? C_WARN : C_TEXT, C_BG, B_PARITY);
 }
 
-void drawToast(TFT_eSPI* g) {
+void drawToast() {
   if (!toastUntil || millis() > toastUntil) return;
-  int h = 24, y = CONTENT_H - h - 2;
-  g->fillRoundRect(10, y, 300, h, 6, C_ACC);
-  g->setTextDatum(MC_DATUM); g->setTextColor(TFT_BLACK);
-  g->drawString(fitText(g, toastMsg, 290, 2), SCR_W / 2, y + h / 2 + 1, 2);
+  uint16_t kc = toastKind == TK_OK ? C_OK : toastKind == TK_BAD ? C_BAD : C_ACC;
+  String m = fitText(toastMsg, 260, F_M);
+  int w = textW(m, F_M) + 40, h = 28;
+  int x = (SCR_W - w) / 2, y = CONTENT_B - h - 6;
+  rrect(x - 1, y - 1, w + 2, h + 2, 14, C_LINE, C_BG);
+  rrect(x, y, w, h, 13, C_CARD2, C_LINE);
+  dot(x + 16, y + h / 2, 4, kc, C_CARD2);
+  txt(m, x + 28, y + h / 2, 0, F_M, C_TEXT, C_CARD2);
 }
 
-void drawModal(TFT_eSPI* g) {
-  if (modal == M_NONE) return;
-  btns.clear();   // only modal buttons are active
-  g->fillRoundRect(16, 8, 288, CONTENT_H - 16, 8, C_PANEL2);
-  g->drawRoundRect(16, 8, 288, CONTENT_H - 16, 8, C_ACC);
-  g->setTextDatum(MC_DATUM);
-  if (modal == M_CONFIRM) {
-    g->setTextColor(C_TEXT);
-    g->drawString(fitText(g, confirmText, 270, 4), SCR_W / 2, 50, 4);
-    g->setTextColor(C_WARN);
-    g->drawString(fitText(g, confirmSub, 270, 2), SCR_W / 2, 84, 2);
-    cBtn(g, 32, 118, 120, 40, "Cancel", C_PANEL, C_TEXT, B_CANCEL);
-    cBtn(g, 168, 118, 120, 40, "Confirm", C_ACC, TFT_BLACK, B_OK);
-  } else {
-    g->setTextColor(C_TEXT);
-    g->drawString("Settings", SCR_W / 2, 26, 2);
-    cBtn(g, 32, 42, 256, 30, "WiFi / server setup", C_PANEL, C_TEXT, B_SET_PORTAL);
-    cBtn(g, 32, 78, 256, 30, "Recalibrate touch", C_PANEL, C_TEXT, B_SET_CAL);
-    cBtn(g, 32, 114, 124, 30, "Invert colours", C_PANEL, C_TEXT, B_SET_INVERT);
-    cBtn(g, 164, 114, 124, 30, "Close", C_ACC, TFT_BLACK, B_CANCEL);
-    g->setTextColor(C_DIM);
-    g->drawString(WiFi.localIP().toString() + "   heap " + String(ESP.getFreeHeap() / 1024) + "k",
-                  SCR_W / 2, 158, 1);
+// Darken what's already in the strip so the dialog stands out (sprite mode only).
+void scrim() {
+  if (G != &spr) return;
+  uint16_t* p = (uint16_t*)spr.getPointer();
+  for (int i = 0, n = SCR_W * stripH; i < n; i++) {
+    uint16_t v = (p[i] >> 8) | (p[i] << 8);
+    v = ((v >> 2) & 0x39E7) + ((v >> 3) & 0x18E3);   // ~37% brightness
+    p[i] = (v >> 8) | (v << 8);
   }
+}
+
+void settingsRow(int y, const char* label, BtnType t, int icon, bool toggle = false, bool on = false) {
+  const int x = 32, w = 256, h = 32;
+  rrect(x, y, w, h, 10, C_CARD2, C_CARD);
+  int ix = x + 18, iy = y + h / 2;
+  if (icon == 0) {                                   // wifi
+    iconWifi(ix - 7, iy + 6, -50, C_ACC, C_ACC);
+  } else if (icon == 1) {                            // target
+    G->drawSmoothCircle(ix, iy, 6, C_ACC, C_CARD2);
+    dot(ix, iy, 2, C_ACC, C_CARD2);
+  } else {                                           // contrast
+    dot(ix, iy, 5, C_ACC, C_CARD2);
+    G->fillRect(ix + 1, iy - 6, 7, 13, C_CARD2);
+    G->drawSmoothCircle(ix, iy, 6, C_ACC, C_CARD2);
+  }
+  txt(label, x + 36, iy, 0, F_M, C_TEXT, C_CARD2);
+  if (toggle) {
+    int tx = x + w - 46, ty = iy - 9;
+    rrect(tx, ty, 34, 18, 9, on ? C_ACC : C_LINE, C_CARD2);
+    dot(on ? tx + 25 : tx + 9, iy, 6, C_TEXT, on ? C_ACC : C_LINE);
+  } else {
+    chevron(x + w - 18, iy, true, C_DIM, C_CARD2);
+  }
+  addBtn(x, y, w, h, t);
+}
+
+void drawModal() {
+  if (modal == M_NONE) return;
+  if (collectBtns) btns.clear();   // only modal buttons are active
+  scrim();
+  if (modal == M_CONFIRM) {
+    const int x = 28, y = 36, w = 264, h = 168;
+    rrect(x, y, w, h, 16, C_CARD, C_BG);
+    G->drawSmoothRoundRect(x, y, 16, 16, w - 1, h - 1, C_LINE);
+    int cx = SCR_W / 2;
+    dot(cx, y + 30, 17, tint(confirmTone, 70), C_CARD);
+    txt("!", cx, y + 30, 1, F_L, confirmTone, tint(confirmTone, 70));
+    txt(fitText(confirmText, w - 24, F_L), cx, y + 66, 1, F_L, C_TEXT, C_CARD);
+    txt(fitText(confirmSub, w - 24, F_S), cx, y + 88, 1, F_S, C_DIM, C_CARD);
+    pillBtn(x + 14, y + 112, 112, 40, "Cancel", C_CARD2, C_TEXT, C_CARD, B_CANCEL);
+    pillBtn(x + 138, y + 112, 112, 40, "Confirm", confirmTone, C_BG, C_CARD, B_OK);
+  } else {
+    const int x = 20, y = 14, w = 280, h = 212;
+    rrect(x, y, w, h, 16, C_CARD, C_BG);
+    G->drawSmoothRoundRect(x, y, 16, 16, w - 1, h - 1, C_LINE);
+    txt("Settings", x + 14, y + 22, 0, F_L, C_TEXT, C_CARD);
+    // close button
+    dot(x + w - 24, y + 22, 13, C_CARD2, C_CARD);
+    G->drawWideLine(x + w - 29, y + 17, x + w - 19, y + 27, 2, C_DIM, C_CARD2);
+    G->drawWideLine(x + w - 19, y + 17, x + w - 29, y + 27, 2, C_DIM, C_CARD2);
+    addBtn(x + w - 44, y, 44, 44, B_CANCEL);
+
+    settingsRow(y + 46, "WiFi & server setup", B_SET_PORTAL, 0);
+    settingsRow(y + 84, "Recalibrate touch", B_SET_CAL, 1);
+    settingsRow(y + 122, "Invert colours", B_SET_INVERT, 2, true, cfgInvert);
+
+    String info = WiFi.localIP().toString() + "  ·  " + String(WiFi.RSSI()) + " dBm  ·  heap " +
+                  String(ESP.getFreeHeap() / 1024) + "k";
+    txt(info, SCR_W / 2, y + 176, 1, F_S, C_DIM, C_CARD);
+    txt(fitText(gqlUrl, w - 24, F_S), SCR_W / 2, y + 194, 1, F_S, C_MUTED, C_CARD);
+  }
+}
+
+void drawScreen() {
+  G->fillRect(0, 0, SCR_W, SCR_H, C_BG);
+  drawHeader();
+  drawTabs();
+  switch (tab) {
+    case T_OVERVIEW: drawOverview(); break;
+    case T_DOCKER:   drawItemList(S.containers, S.dockerOk, S.dockerErr, pageDocker, "No containers", "containers"); break;
+    case T_VMS:      drawItemList(S.vms, S.vmsOk, S.vmsErr, pageVms, "No VMs", "VMs"); break;
+    case T_ARRAY:    drawArray(); break;
+  }
+  drawToast();
+  drawModal();
 }
 
 void redraw() {
   btns.clear();
   lock();
-  drawHeader();
-  drawTabs();
-  TFT_eSPI* g;
-  if (useSprite) { spr.fillSprite(C_BG); g = &spr; }
-  else { tft.setViewport(0, CONTENT_Y, SCR_W, CONTENT_H); tft.fillScreen(C_BG); g = &tft; }
-  switch (tab) {
-    case T_OVERVIEW: drawOverview(g); break;
-    case T_DOCKER:   drawItemList(g, S.containers, S.dockerOk, S.dockerErr, pageDocker, "No containers"); break;
-    case T_VMS:      drawItemList(g, S.vms, S.vmsOk, S.vmsErr, pageVms, "No VMs"); break;
-    case T_ARRAY:    drawArray(g); break;
+  if (stripH) {
+    G = &spr;
+    for (int sy = 0; sy < SCR_H; sy += stripH) {
+      collectBtns = sy == 0;
+      spr.resetViewport();
+      spr.setViewport(0, -sy, SCR_W, SCR_H);   // draw in screen coordinates, clipped to this strip
+      drawScreen();
+      spr.resetViewport();
+      spr.pushSprite(0, sy);
+    }
+    collectBtns = true;
+  } else {
+    G = &tft;
+    drawScreen();
   }
-  drawToast(g);
-  drawModal(g);
   unlock();
-  if (useSprite) spr.pushSprite(0, CONTENT_Y);
-  else tft.resetViewport();
 }
 
 // =====================================================================
 // Input handling
 // =====================================================================
-void askConfirm(ActKind k, const String& id, const String& label, const String& text, const String& sub) {
+void askConfirm(ActKind k, const String& id, const String& label, const String& text, const String& sub,
+                uint16_t tone) {
   confirmAct.kind = k; confirmAct.id = id; confirmAct.label = label;
-  confirmText = text; confirmSub = sub;
+  confirmText = text; confirmSub = sub; confirmTone = tone;
   modal = M_CONFIRM;
 }
 
@@ -710,32 +978,32 @@ void onTap(int x, int y) {
                            : (it.running ? A_VM_STOP : A_VM_START);
           String verb = it.running ? "Stop" : "Start";
           askConfirm(k, it.id, verb + " " + it.name, verb + " " + it.name + "?",
-                     dock ? "Docker container" : "Virtual machine");
+                     dock ? "Docker container" : "Virtual machine", it.running ? C_BAD : C_OK);
         }
         break;
       }
       case B_ARRAY:
         if (S.arrayState == "STARTED")
-          askConfirm(A_ARRAY_STOP, "", "stop array", "Stop the array?", "Stops ALL Docker containers & VMs");
+          askConfirm(A_ARRAY_STOP, "", "stop array", "Stop the array?", "Stops ALL Docker containers & VMs", C_BAD);
         else
-          askConfirm(A_ARRAY_START, "", "start array", "Start the array?", "Docker & VMs will autostart");
+          askConfirm(A_ARRAY_START, "", "start array", "Start the array?", "Docker & VMs will autostart", C_OK);
         break;
       case B_PARITY:
         if (S.parityStatus == "RUNNING" || S.parityStatus == "PAUSED")
-          askConfirm(A_PARITY_CANCEL, "", "cancel parity", "Cancel parity check?", "Progress will be lost");
+          askConfirm(A_PARITY_CANCEL, "", "cancel parity", "Cancel parity check?", "Progress will be lost", C_WARN);
         else
-          askConfirm(A_PARITY_START, "", "parity check", "Start parity check?", "Read-only check (no corrections)");
+          askConfirm(A_PARITY_START, "", "parity check", "Start parity check?", "Read-only check (no corrections)", C_ACC);
         break;
       case B_OK:
         pending = confirmAct;
-        setToast("Working: " + confirmAct.label + "...", 60000);
+        setToast("Working: " + confirmAct.label + "…", 60000, TK_INFO);
         modal = M_NONE;
         break;
       case B_CANCEL: modal = M_NONE; break;
       case B_SET_PORTAL:
         prefs.begin("upanel", false); prefs.putBool("portal", true); prefs.end();
         unlock();
-        tft.fillScreen(C_BG);
+        screenMsg("Restarting", "Opening WiFi & server setup", "", C_ACC);
         ESP.restart();
         return;
       case B_SET_CAL: modal = M_NONE; wantCalibrate = true; break;
@@ -770,19 +1038,24 @@ bool paramsSaved = false;
 void onSaveParams() { paramsSaved = true; }
 
 void onPortalStart(WiFiManager*) {
+  G = &tft;
   tft.fillScreen(C_BG);
-  tft.setTextDatum(MC_DATUM);
-  tft.setTextColor(C_ACC);
-  tft.drawString("Setup mode", 160, 40, 4);
-  tft.setTextColor(C_TEXT);
-  tft.drawString("1. On your phone, join WiFi:", 160, 85, 2);
-  tft.setTextColor(C_WARN);
-  tft.drawString(AP_NAME, 160, 108, 4);
-  tft.setTextColor(C_TEXT);
-  tft.drawString("2. Open http://192.168.4.1 if no page pops up", 160, 140, 2);
-  tft.drawString("3. Pick your WiFi, enter Unraid URL + API key", 160, 162, 2);
-  tft.setTextColor(C_DIM);
-  tft.drawString("URL example: http://192.168.1.10", 160, 196, 2);
+  txt("Setup mode", SCR_W / 2, 30, 1, F_XL, C_ACC, C_BG);
+  const char* steps[3] = {"On your phone, join WiFi", "Open 192.168.4.1 if no page pops up",
+                          "Pick your WiFi, add Unraid URL + API key"};
+  for (int i = 0; i < 3; i++) {
+    int y = 70 + i * 50;
+    rrect(16, y - 18, 288, 42, 12, C_CARD, C_BG);
+    dot(38, y + 3, 11, C_ACC_BG, C_CARD);
+    txt(String(i + 1), 38, y + 3, 1, F_M, C_ACC, C_ACC_BG);
+    if (i == 0) {
+      txt(steps[i], 58, y - 4, 0, F_S, C_DIM, C_CARD);
+      txt(AP_NAME, 58, y + 12, 0, F_M, C_TEXT, C_CARD);
+    } else {
+      txt(steps[i], 58, y + 3, 0, F_S, C_TEXT, C_CARD);
+    }
+  }
+  txt("URL example: http://192.168.1.10", SCR_W / 2, 226, 1, F_S, C_MUTED, C_BG);
 }
 
 void connectWiFi(bool forcePortal) {
@@ -817,8 +1090,7 @@ void connectWiFi(bool forcePortal) {
     prefs.end();
   }
   if (!ok || WiFi.status() != WL_CONNECTED) {
-    tft.fillScreen(C_BG); tft.setTextDatum(MC_DATUM); tft.setTextColor(C_BAD);
-    tft.drawString("WiFi failed - restarting", 160, 120, 2);
+    screenMsg("WiFi failed", "Restarting…", "", C_BAD);
     delay(2000);
     ESP.restart();
   }
@@ -849,10 +1121,7 @@ void setup() {
   if (!cal.valid) calibrate();
 
   // splash — hold the screen to force setup mode
-  tft.fillScreen(C_BG);
-  tft.setTextDatum(MC_DATUM);
-  tft.setTextColor(C_ACC);  tft.drawString("Unraid Panel", 160, 100, 4);
-  tft.setTextColor(C_DIM);  tft.drawString("Hold screen now to enter setup", 160, 140, 2);
+  screenMsg("Unraid Panel", "", "Hold the screen now to enter setup", C_ACC);
   bool force = false;
   uint32_t t0 = millis();
   while (millis() - t0 < 1500) { if (ts.touched()) { force = true; break; } delay(20); }
@@ -861,8 +1130,7 @@ void setup() {
   if (prefs.getBool("portal", false)) { force = true; prefs.putBool("portal", false); }
   prefs.end();
 
-  tft.fillScreen(C_BG);
-  tft.setTextColor(C_TEXT); tft.drawString("Connecting to WiFi...", 160, 120, 2);
+  screenMsg("Unraid Panel", "Connecting to WiFi…", "", C_ACC);
   connectWiFi(force);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
@@ -872,9 +1140,11 @@ void setup() {
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   setenv("TZ", "UTC0", 1); tzset();
 
-  spr.setColorDepth(8);
-  useSprite = spr.createSprite(SCR_W, CONTENT_H) != nullptr;
-  Serial.printf("sprite=%d heap=%u url=%s\n", useSprite, ESP.getFreeHeap(), gqlUrl.c_str());
+  spr.setColorDepth(16);
+  for (int h : {80, 48, 30}) {
+    if (spr.createSprite(SCR_W, h) != nullptr) { stripH = h; break; }
+  }
+  Serial.printf("strip=%d heap=%u url=%s\n", stripH, ESP.getFreeHeap(), gqlUrl.c_str());
 
   tft.fillScreen(C_BG);
   xTaskCreatePinnedToCore(fetcherTask, "fetch", 16384, nullptr, 1, nullptr, 0);
