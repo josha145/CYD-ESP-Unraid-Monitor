@@ -1,5 +1,7 @@
 # Unraid Panel (ESP32-32E 2.8" touch display)
 
+<img width="2048" height="878" alt="eca3062b-6928-4220-9ac3-afaddfeff532" src="https://github.com/user-attachments/assets/8752045d-5a9f-453a-94db-52270c7a6913" />
+
 Firmware for the 2.8" ESP32-32E resistive-touch board (LCDWiki E32R28T, "Cheap Yellow Display").
 It shows your Unraid server's status and lets you control it, using the GraphQL API built into **Unraid 7.2+**.
 (On older versions, install the *Unraid Connect* plugin to get the API.)
