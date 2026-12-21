@@ -15,6 +15,8 @@
 #include <math.h>
 #include <vector>
 #include <algorithm>
+#include <esp_attr.h>
+#include <esp_system.h>
 
 // Anti-aliased Inter fonts (generated with tools/make_vlw_font.py)
 #include "fonts/InterMed12.h"
@@ -114,6 +116,20 @@ TFT_eSPI* G = &tft;
 int stripH = 0;                   // 0 = drawing directly to the display
 const uint8_t* loadedFont[2] = {nullptr, nullptr};
 
+// ---------- Crash diagnostics ----------
+// Kept in RTC memory, which survives a crash reboot, so the next boot can say what was going on.
+RTC_NOINIT_ATTR uint32_t rtcMagic, rtcDrawStage, rtcFetchStage, rtcMinHeap, rtcCrashes;
+const uint32_t RTC_MAGIC = 0x55504E31;
+enum { ST_IDLE, ST_DRAW, ST_PUSH, ST_CORE, ST_DOCKER, ST_VMS, ST_PARITY, ST_ACTION };
+const char* stageName(uint32_t s) {
+  switch (s) {
+    case ST_DRAW: return "drawing"; case ST_PUSH: return "sending to screen";
+    case ST_CORE: return "fetching status"; case ST_DOCKER: return "fetching Docker";
+    case ST_VMS: return "fetching VMs"; case ST_PARITY: return "fetching parity";
+    case ST_ACTION: return "running an action"; default: return "idle";
+  }
+}
+
 // =====================================================================
 // Helpers
 // =====================================================================
@@ -135,9 +151,39 @@ void initColors() {
   C_ACC_BG = tint(C_ACC); C_OK_BG = tint(C_OK); C_BAD_BG = tint(C_BAD); C_WARN_BG = tint(C_WARN);
 }
 
+// TFT_eSPI's loadFont() mallocs and parses a font's glyph table on every call. Parse each font
+// once at boot and afterwards just point the drawing object at the cached tables, so drawing
+// never touches the heap (the fetch task may be using most of it for an HTTPS handshake).
+struct FontCache {
+  const uint8_t* src = nullptr;
+  TFT_eSPI::fontMetrics m;
+  uint16_t* uni; uint8_t *h, *w, *adv; int16_t* dy; int8_t* dx; uint32_t* bmp;
+} fontCache[4];
+
+void cacheFont(int i, const uint8_t* f) {
+  FontCache& c = fontCache[i];
+  tft.loadFont(f);
+  c.src = f; c.m = tft.gFont;
+  c.uni = tft.gUnicode; c.h = tft.gHeight; c.w = tft.gWidth; c.adv = tft.gxAdvance;
+  c.dy = tft.gdY; c.dx = tft.gdX; c.bmp = tft.gBitmap;
+  // detach the tables so TFT_eSPI never frees them
+  tft.gUnicode = nullptr; tft.gHeight = nullptr; tft.gWidth = nullptr; tft.gxAdvance = nullptr;
+  tft.gdY = nullptr; tft.gdX = nullptr; tft.gBitmap = nullptr; tft.fontLoaded = false;
+}
+
+void initFonts() { cacheFont(0, F_S); cacheFont(1, F_M); cacheFont(2, F_L); cacheFont(3, F_XL); }
+
 void useFont(const uint8_t* f) {
   int i = G == &tft ? 0 : 1;
-  if (loadedFont[i] != f) { G->loadFont(f); loadedFont[i] = f; }
+  if (loadedFont[i] == f) return;
+  for (FontCache& c : fontCache) {
+    if (c.src != f) continue;
+    G->gFont = c.m;
+    G->gUnicode = c.uni; G->gHeight = c.h; G->gWidth = c.w; G->gxAdvance = c.adv;
+    G->gdY = c.dy; G->gdX = c.dx; G->gBitmap = c.bmp; G->fontLoaded = true;
+    loadedFont[i] = f;
+    return;
+  }
 }
 
 int textW(const String& s, const uint8_t* f) { useFont(f); return G->textWidth(s); }
@@ -163,6 +209,25 @@ void rrect(int x, int y, int w, int h, int r, uint16_t c, uint16_t bg) {
 }
 
 void dot(int x, int y, int r, uint16_t c, uint16_t bg) { G->fillSmoothCircle(x, y, r, c, bg); }
+
+// Anti-aliased line with round ends, drawn pixel by pixel so it works with strip rendering.
+void aaLine(float ax, float ay, float bx, float by, float wd, uint16_t c, uint16_t bg) {
+  float r = wd / 2, dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+  int x0 = floor(min(ax, bx) - r - 1), x1 = ceil(max(ax, bx) + r + 1);
+  int y0 = floor(min(ay, by) - r - 1), y1 = ceil(max(ay, by) + r + 1);
+  for (int y = y0; y <= y1; y++) {
+    for (int x = x0; x <= x1; x++) {
+      float t = l2 > 0 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0;
+      t = constrain(t, 0.0f, 1.0f);
+      float ex = x - (ax + t * dx), ey = y - (ay + t * dy);
+      float a = r + 0.5f - sqrtf(ex * ex + ey * ey);
+      if (a <= 0) continue;
+      if (a >= 1) { G->drawPixel(x, y, c); continue; }
+      uint16_t under = G == &tft ? bg : G->readPixel(x, y);
+      G->drawPixel(x, y, G->alphaBlend((uint8_t)(a * 255), c, under));
+    }
+  }
+}
 
 double toNum(JsonVariantConst v) {
   if (v.is<const char*>()) return atof(v.as<const char*>());
@@ -230,7 +295,7 @@ void iconDisk(int cx, int cy, uint16_t c, uint16_t bg) {     // two drive bays
 void iconGear(int cx, int cy, uint16_t c, uint16_t bg) {
   for (int i = 0; i < 4; i++) {
     float a = i * PI / 4;
-    G->drawWideLine(cx - cos(a) * 7, cy - sin(a) * 7, cx + cos(a) * 7, cy + sin(a) * 7, 3, c, bg);
+    aaLine(cx - cos(a) * 7, cy - sin(a) * 7, cx + cos(a) * 7, cy + sin(a) * 7, 3, c, bg);
   }
   dot(cx, cy, 5, c, bg);
   dot(cx, cy, 2, bg, c);
@@ -246,8 +311,8 @@ void iconPlay(int cx, int cy, uint16_t c) { G->fillTriangle(cx - 3, cy - 5, cx -
 void iconStop(int cx, int cy, uint16_t c, uint16_t bg) { rrect(cx - 4, cy - 4, 9, 9, 2, c, bg); }
 void chevron(int cx, int cy, bool right, uint16_t c, uint16_t bg) {
   int d = right ? 1 : -1;
-  G->drawWideLine(cx - 2 * d, cy - 5, cx + 2 * d, cy, 2, c, bg);
-  G->drawWideLine(cx + 2 * d, cy, cx - 2 * d, cy + 5, 2, c, bg);
+  aaLine(cx - 2 * d, cy - 5, cx + 2 * d, cy, 2, c, bg);
+  aaLine(cx + 2 * d, cy, cx - 2 * d, cy + 5, 2, c, bg);
 }
 
 // Gauge ring: 270° sweep with the opening at the bottom.
@@ -570,15 +635,19 @@ void fetcherTask(void*) {
     lock();
     if (pending.kind != A_NONE) { a = pending; pending = Action(); has = true; }
     unlock();
-    if (has) { runAction(a); forceAll = true; }
+    if (has) { rtcFetchStage = ST_ACTION; runAction(a); forceAll = true; }
 
     uint32_t now = millis();
     bool all = forceAll; forceAll = false;
-    if (first || all || now - lastCore >= 5000) { fetchCore(); lastCore = millis(); }
+    if (first || all || now - lastCore >= 5000) { rtcFetchStage = ST_CORE; fetchCore(); lastCore = millis(); }
     if (first || all || now - lastSlow >= 15000) {
-      fetchDocker(); fetchVms(); fetchParity(); lastSlow = millis();
+      rtcFetchStage = ST_DOCKER; fetchDocker();
+      rtcFetchStage = ST_VMS;    fetchVms();
+      rtcFetchStage = ST_PARITY; fetchParity();
+      lastSlow = millis();
     }
     first = false;
+    rtcFetchStage = ST_IDLE;
     vTaskDelay(pdMS_TO_TICKS(100));
   }
 }
@@ -895,8 +964,8 @@ void drawModal() {
     txt("Settings", x + 14, y + 22, 0, F_L, C_TEXT, C_CARD);
     // close button
     dot(x + w - 24, y + 22, 13, C_CARD2, C_CARD);
-    G->drawWideLine(x + w - 29, y + 17, x + w - 19, y + 27, 2, C_DIM, C_CARD2);
-    G->drawWideLine(x + w - 19, y + 17, x + w - 29, y + 27, 2, C_DIM, C_CARD2);
+    aaLine(x + w - 29, y + 17, x + w - 19, y + 27, 2, C_DIM, C_CARD2);
+    aaLine(x + w - 19, y + 17, x + w - 29, y + 27, 2, C_DIM, C_CARD2);
     addBtn(x + w - 44, y, 44, 44, B_CANCEL);
 
     settingsRow(y + 46, "WiFi & server setup", B_SET_PORTAL, 0);
@@ -933,15 +1002,19 @@ void redraw() {
       collectBtns = sy == 0;
       spr.resetViewport();
       spr.setViewport(0, -sy, SCR_W, SCR_H);   // draw in screen coordinates, clipped to this strip
+      rtcDrawStage = ST_DRAW;
       drawScreen();
       spr.resetViewport();
+      rtcDrawStage = ST_PUSH;
       spr.pushSprite(0, sy);
     }
     collectBtns = true;
   } else {
     G = &tft;
+    rtcDrawStage = ST_DRAW;
     drawScreen();
   }
+  rtcDrawStage = ST_IDLE;
   unlock();
 }
 
@@ -1103,6 +1176,30 @@ void connectWiFi(bool forcePortal) {
 // =====================================================================
 // Setup / loop
 // =====================================================================
+// After a crash, show what happened before the normal splash (and log it to serial).
+void showLastRestart() {
+  esp_reset_reason_t r = esp_reset_reason();
+  bool fresh = rtcMagic != RTC_MAGIC || r == ESP_RST_POWERON;
+  if (fresh) { rtcMagic = RTC_MAGIC; rtcCrashes = 0; rtcDrawStage = rtcFetchStage = ST_IDLE; rtcMinHeap = 0; return; }
+  const char* why = nullptr;
+  switch (r) {
+    case ESP_RST_PANIC:    why = "Crash (panic)"; break;
+    case ESP_RST_INT_WDT:  why = "Crash (interrupt watchdog)"; break;
+    case ESP_RST_TASK_WDT: why = "Crash (task watchdog)"; break;
+    case ESP_RST_WDT:      why = "Crash (watchdog)"; break;
+    case ESP_RST_BROWNOUT: why = "Power dip (brownout)"; break;
+    default: break;
+  }
+  if (!why) { rtcDrawStage = rtcFetchStage = ST_IDLE; return; }
+  rtcCrashes++;
+  String l1 = String("Screen: ") + stageName(rtcDrawStage) + "  ·  Network: " + stageName(rtcFetchStage);
+  String l2 = "Lowest free memory " + String(rtcMinHeap / 1024) + " KB  ·  restart #" + String(rtcCrashes);
+  Serial.printf("LAST RESTART: %s | %s | %s\n", why, l1.c_str(), l2.c_str());
+  screenMsg(why, l1, l2, C_BAD);
+  rtcDrawStage = rtcFetchStage = ST_IDLE;
+  delay(4000);
+}
+
 void setup() {
   Serial.begin(115200);
   mtx = xSemaphoreCreateMutex();
@@ -1118,7 +1215,9 @@ void setup() {
   touchSPI.begin(XPT_CLK, XPT_MISO, XPT_MOSI, XPT_CS);
   ts.begin(touchSPI);
 
+  initFonts();
   if (!cal.valid) calibrate();
+  showLastRestart();
 
   // splash — hold the screen to force setup mode
   screenMsg("Unraid Panel", "", "Hold the screen now to enter setup", C_ACC);
@@ -1141,7 +1240,7 @@ void setup() {
   setenv("TZ", "UTC0", 1); tzset();
 
   spr.setColorDepth(16);
-  for (int h : {80, 48, 30}) {
+  for (int h : {60, 40, 30}) {
     if (spr.createSprite(SCR_W, h) != nullptr) { stripH = h; break; }
   }
   Serial.printf("strip=%d heap=%u url=%s\n", stripH, ESP.getFreeHeap(), gqlUrl.c_str());
@@ -1158,6 +1257,13 @@ void loop() {
     uiDirty = true;
   }
   handleTouch();
+
+  static uint32_t lastHeapLog = 0;
+  rtcMinHeap = ESP.getMinFreeHeap();
+  if (millis() - lastHeapLog > 10000) {
+    lastHeapLog = millis();
+    Serial.printf("heap free=%u min=%u maxblock=%u\n", ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getMaxAllocHeap());
+  }
 
   static uint32_t lastToastCheck = 0;
   bool toastExpired = false;
